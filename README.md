@@ -39,7 +39,7 @@ or when you're in the right group).
 
 | Variable | Meaning | Default |
 |---|---|---|
-| `KMSG_TERMINAL` | Prefix that runs a command in a new terminal window, e.g. `xterm -e`, `gnome-terminal --` | first of kitty, gnome-terminal, xterm, x-terminal-emulator |
+| `KMSG_TERMINAL` | Prefix that runs a command in a new terminal window, e.g. `xterm -e`, `gnome-terminal --` | first of ghostty, kitty, gnome-terminal, xterm, x-terminal-emulator |
 | `KMSG_LEVELS` | Only these levels trigger a popup, e.g. `emerg,alert,crit,err,warn` | all levels |
 | `KMSG_IGNORE` | Extended regex; matching messages never trigger a popup | none |
 | `KMSG_FONT_SIZE` | Viewer font size in points. The terminal renders at this size, so text stays sharp. | `20` |

@@ -11,8 +11,8 @@
 #
 # Configuration (environment variables, all optional):
 #   KMSG_TERMINAL   Command prefix that runs a program in a new terminal window,
-#                   e.g. "kitty --title Kernel" or "xterm -e" or
-#                   "gnome-terminal --". Default: first of kitty,
+#                   e.g. "ghostty -e" or "kitty --title Kernel" or "xterm -e" or
+#                   "gnome-terminal --". Default: first of ghostty, kitty,
 #                   gnome-terminal, xterm, x-terminal-emulator found.
 #   KMSG_LEVELS     Only pop up for these levels (dmesg --level syntax),
 #                   e.g. "emerg,alert,crit,err,warn". Default: all levels.
@@ -30,7 +30,7 @@
 #                   the window edge. Widening the window does not bring back
 #                   text that was already cut off.
 #   KMSG_ROWS       Viewer height in rows. Default: 30.
-#                   These settings apply to the built-in kitty, gnome-terminal and
+#                   These settings apply to the built-in ghostty, kitty, gnome-terminal and
 #                   xterm choices, not to a custom KMSG_TERMINAL.
 #   KMSG_VIEW_CMD   Shell command the terminal runs. Default: dmesg -wT with
 #                   colors kept, piped through sed to shorten
@@ -89,7 +89,16 @@ pick_terminal() {
     if [[ -n ${KMSG_TERMINAL:-} ]]; then
         echo "$KMSG_TERMINAL"; return
     fi
-    if command -v kitty >/dev/null; then
+    if command -v ghostty >/dev/null; then
+        # Any CLI option already turns off single-instance mode; say so
+        # anyway, since a shared instance would outlive the viewer.
+        # confirm-close-surface=false: closing the viewer while dmesg runs
+        # would otherwise ask "close this terminal?".
+        # window-width/height are in cells (GTK ignores the decorations, so
+        # the grid may come out a row or so short).
+        echo "ghostty --title=$TITLE --font-size=$FONT_SIZE --gtk-single-instance=false" \
+             "--confirm-close-surface=false --window-width=$COLS --window-height=$ROWS -e"
+    elif command -v kitty >/dev/null; then
         # remember_window_size=no: otherwise kitty reuses the last window size.
         echo "kitty --title $TITLE -o font_size=$FONT_SIZE -o remember_window_size=no" \
              "-o initial_window_width=${COLS}c -o initial_window_height=${ROWS}c"
