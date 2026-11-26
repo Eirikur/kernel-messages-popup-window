@@ -1,0 +1,188 @@
+#!/usr/bin/env bash
+# kmsg-popup: wait for new kernel messages and pop up a terminal running
+# "dmesg -wT" to show them (timestamps trimmed to just the time of day). If the viewer terminal is already open, do nothing;
+# it is already following the log.
+#
+# How "is the viewer still open?" is answered without tracking PIDs:
+# the viewer runs dmesg under a flock(1) lock. While the terminal is open the
+# lock is held. When the user closes the window, dmesg dies and the lock is
+# released. This works with any terminal, even ones like gnome-terminal that
+# hand the window off to a server process.
+#
+# Configuration (environment variables, all optional):
+#   KMSG_TERMINAL   Command prefix that runs a program in a new terminal window,
+#                   e.g. "kitty --title Kernel" or "xterm -e" or
+#                   "gnome-terminal --". Default: first of kitty,
+#                   gnome-terminal, xterm, x-terminal-emulator found.
+#   KMSG_LEVELS     Only pop up for these levels (dmesg --level syntax),
+#                   e.g. "emerg,alert,crit,err,warn". Default: all levels.
+#                   The viewer always shows everything.
+#   KMSG_IGNORE     Extended regex. Messages matching it never trigger a popup
+#                   (they still appear in an open viewer).
+#   KMSG_FONT_SIZE  Font size in points for the viewer. Default: 20.
+#                   The terminal renders the font at this size, so it stays
+#                   sharp (unlike scaling the window).
+#   KMSG_COLS       Viewer width in columns, or "auto" to fill KMSG_WIDTH_PCT
+#                   percent of the primary screen's width (needs xrandr).
+#                   Default: 150.
+#   KMSG_WIDTH_PCT  Share of the screen width for "auto". Default: 95.
+#   KMSG_WRAP       1 wraps long lines. Default: 0, which cuts them off at
+#                   the window edge. Widening the window does not bring back
+#                   text that was already cut off.
+#   KMSG_ROWS       Viewer height in rows. Default: 30.
+#                   These settings apply to the built-in kitty, gnome-terminal and
+#                   xterm choices, not to a custom KMSG_TERMINAL.
+#   KMSG_VIEW_CMD   Shell command the terminal runs. Default: dmesg -wT with
+#                   colors kept, piped through sed to shorten
+#                   "[Thu Nov 26 14:40:31 2026]" to "[14:40:31]".
+#   KMSG_RAISE_DELAY  Seconds after the last message of a burst before the
+#                   viewer is raised to the front with wmctrl, so it lands on
+#                   top of windows the event opened (e.g. a file manager for
+#                   a new thumb drive). Default: 2. Set to 0 to never raise.
+#
+# Stopping the watcher (Ctrl-C, kill, logout) also closes the viewer window.
+#
+#   KMSG_DMESG      dmesg binary to use (for testing). Default: dmesg.
+
+set -u
+
+DMESG=${KMSG_DMESG:-dmesg}
+# stdbuf/sed -u keep the pipeline line-buffered so messages appear at once.
+# The sed pattern matches dmesg's ctime stamp; color codes sit outside it.
+# ESC[?7l turns off the terminal's autowrap (DECAWM), so long lines are cut
+# at the right edge instead of wrapping.
+WRAP=${KMSG_WRAP:-0}
+NOWRAP_CMD=""
+[[ $WRAP == 1 ]] || NOWRAP_CMD="printf '\\033[?7l'; "
+DEFAULT_VIEW_CMD="${NOWRAP_CMD}stdbuf -oL $(printf %q "$DMESG") -wT --color=always | sed -u -E \
+'s/\[[A-Z][a-z]{2} [A-Z][a-z]{2} +[0-9]+ ([0-9]{2}:[0-9]{2}:[0-9]{2}) [0-9]{4}\]/[\1]/'"
+VIEW_CMD=${KMSG_VIEW_CMD:-$DEFAULT_VIEW_CMD}
+LEVELS=${KMSG_LEVELS:-}
+IGNORE=${KMSG_IGNORE:-}
+FONT_SIZE=${KMSG_FONT_SIZE:-20}
+COLS_SETTING=${KMSG_COLS:-150}
+WIDTH_PCT=${KMSG_WIDTH_PCT:-95}
+ROWS=${KMSG_ROWS:-30}
+RAISE_DELAY=${KMSG_RAISE_DELAY:-2}
+TITLE=${KMSG_TITLE:-Kernel-messages}
+LOCK="${XDG_RUNTIME_DIR:-/tmp}/kmsg-popup-$(id -u).lock"
+SELF_LOCK="${LOCK%.lock}.watcher.lock"
+
+# Columns that fit WIDTH_PCT of the primary screen at FONT_SIZE.
+# A monospace cell is about 0.6 em wide; at 96 DPI a point is 96/72 pixels.
+# (Measured with kitty at 20pt: 16 pixels per column, matching this formula.)
+auto_columns() {
+    local screen_px dpi
+    screen_px=$(xrandr --query 2>/dev/null |
+        awk '/ connected/ { for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+x[0-9]+\+/) {
+                 split($i, a, "x"); w = a[1]; if ($0 ~ / primary /) { print w; exit } if (!first) first = w } }
+             END { if (first) print first }' | head -1)
+    [[ -n $screen_px ]] || { echo 180; return; }
+    dpi=$(xrdb -query 2>/dev/null | awk '/^Xft.dpi:/ { print $2 }')
+    awk -v w="$screen_px" -v pct="$WIDTH_PCT" -v pt="$FONT_SIZE" -v dpi="${dpi:-96}" \
+        'BEGIN { printf "%d", (w * pct / 100) / (pt * dpi / 72 * 0.6) }'
+}
+
+pick_terminal() {
+    local COLS=$COLS_SETTING
+    [[ $COLS == auto ]] && COLS=$(auto_columns)
+    if [[ -n ${KMSG_TERMINAL:-} ]]; then
+        echo "$KMSG_TERMINAL"; return
+    fi
+    if command -v kitty >/dev/null; then
+        # remember_window_size=no: otherwise kitty reuses the last window size.
+        echo "kitty --title $TITLE -o font_size=$FONT_SIZE -o remember_window_size=no" \
+             "-o initial_window_width=${COLS}c -o initial_window_height=${ROWS}c"
+    elif command -v gnome-terminal >/dev/null; then
+        # gnome-terminal has no font-size option; --zoom scales the profile
+        # font (assumed 12pt), and the glyphs are re-rendered, so still sharp.
+        local zoom
+        zoom=$(awk -v f="$FONT_SIZE" 'BEGIN { printf "%.2f", f / 12 }')
+        echo "gnome-terminal --title=$TITLE --geometry=${COLS}x${ROWS} --zoom=$zoom --"
+    elif command -v xterm >/dev/null; then
+        echo "xterm -T $TITLE -fa Monospace -fs $FONT_SIZE -geometry ${COLS}x${ROWS} -e"
+    elif command -v x-terminal-emulator >/dev/null; then echo "x-terminal-emulator -e"
+    else echo "kmsg-popup: no terminal emulator found; set KMSG_TERMINAL" >&2; exit 1
+    fi
+}
+
+viewer_open() {
+    # If we can grab the lock, nobody holds it, so no viewer is open.
+    ! flock -n "$LOCK" true
+}
+
+launch_viewer() {
+    local term
+    term=$(pick_terminal) || return
+    # shellcheck disable=SC2086  # word splitting of the terminal prefix is intended
+    setsid $term flock -w 5 "$LOCK" sh -c "$VIEW_CMD" >/dev/null 2>&1 < /dev/null 3<&- 9>&- &
+    # Give the terminal a few seconds to start and take the lock, so a burst
+    # of messages (e.g. a USB device enumerating) opens only one window.
+    for _ in $(seq 50); do
+        viewer_open && return
+        sleep 0.1
+    done
+}
+
+raise_viewer() {
+    # -F: exact, case-sensitive title match. Without it wmctrl matches any
+    # title containing the text, e.g. an editor open on this project.
+    # -R: move the window to the current desktop, raise it and focus it.
+    command -v wmctrl >/dev/null && viewer_open && wmctrl -F -R "$TITLE"
+}
+
+close_viewer() {
+    # Everything in the viewer (flock, sh, dmesg, sed) holds the lock file
+    # open. Ending them makes the terminal close its window.
+    fuser -s -k -TERM "$LOCK" 2>/dev/null
+}
+
+cleanup() {
+    trap - EXIT INT TERM HUP
+    [[ -n ${reader_pid:-} ]] && kill "$reader_pid" 2>/dev/null
+    close_viewer
+}
+
+# Only one watcher per user.
+exec 9>"$SELF_LOCK"
+if ! flock -n 9; then
+    echo "kmsg-popup: already running" >&2
+    exit 0
+fi
+
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+follow_args=(-W)
+[[ -n $LEVELS ]] && follow_args+=(--level "$LEVELS")
+
+# Reading with a timeout lets us notice when a burst of messages has ended
+# (no new line for RAISE_DELAY seconds) and raise the viewer then.
+read_timeout=$RAISE_DELAY
+[[ $read_timeout == 0 ]] && read_timeout=3600
+raise_pending=0
+
+while true; do
+    exec 3< <("$DMESG" "${follow_args[@]}" --color=never 2>&1 9>&-)
+    reader_pid=$!
+    while true; do
+        if IFS= read -r -t "$read_timeout" -u 3 line; then
+            [[ -n $IGNORE && $line =~ $IGNORE ]] && continue
+            viewer_open || launch_viewer
+            [[ $RAISE_DELAY != 0 ]] && raise_pending=1
+        elif (( $? > 128 )); then
+            # Timed out: the burst is over.
+            if (( raise_pending )); then
+                raise_viewer
+                raise_pending=0
+            fi
+        else
+            break  # dmesg exited
+        fi
+    done
+    exec 3<&-
+    # dmesg exited (should not happen). Avoid a tight loop, then resume.
+    sleep 5
+done

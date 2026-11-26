@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Kernel message popup
+Comment=Pop up a terminal running dmesg -wT when new kernel messages arrive
+Exec=sh -c 'exec "$HOME/.local/bin/kmsg-popup"'
+Terminal=false
+X-GNOME-Autostart-enabled=true
